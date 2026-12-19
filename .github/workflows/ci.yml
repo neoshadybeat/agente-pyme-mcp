@@ -1,5 +1,7 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -13,3 +15,39 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
+      # Calendar maths must not depend on the machine's zone.
+      - run: pnpm test
+        env:
+          TZ: Pacific/Auckland
+      - run: pnpm demo
+        env:
+          NO_COLOR: "1"
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scan the whole history for secrets
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Dependency audit (production, high and above)
+        run: pnpm audit --prod --audit-level high
+      - name: Secret scan (gitleaks)
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.28.0 \
+            git /repo --redact --verbose --exit-code 1
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t agente-pyme .
+      - name: Image runs as non-root and refuses to start without secrets
+        run: |
+          test "$(docker run --rm --entrypoint id agente-pyme -u)" != "0"
+          ! docker run --rm agente-pyme

@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AuditLog } from "../src/audit.ts";
 import { Backoffice, BackofficeError } from "../src/backoffice.ts";
-import { createServer } from "../src/server.ts";
+import type { Scheduler } from "../src/calendar.ts";
+import { createServer, fixtureScheduler } from "../src/server.ts";
 
 const seed = fileURLToPath(new URL("../data/seed.json", import.meta.url));
 const today = () => new Date("2026-10-26T10:00:00Z");
@@ -130,8 +131,38 @@ describe("quote pdf and e-signature", () => {
   });
 });
 
+describe("daily briefing", () => {
+  it("summarises what needs attention, in plain text with figures from code", () => {
+    const b = backoffice();
+    const q = b.createQuoteDraft({ clientId: "C002", lines: [{ productId: "P-CASS-70", quantity: 1, discount: 0.2 }] });
+    const a = b.createQuoteDraft({ clientId: "C001", lines: [{ productId: "P-SPLIT-35", quantity: 1 }] });
+    b.approveQuote(a.id, "Ana", "staff");
+    b.draftWhatsappReply("W001", "Os lo preparamos hoy.");
+    const text = b.dailyBriefing();
+    expect(text).toMatch(/^Resumen del día 2026-10-26/);
+    expect(text).toMatch(/Facturas vencidas, 7320,50\s€ en total \(3\)/);
+    expect(text).toContain("WhatsApp por contestar (1)\n  - W003");
+    expect(text).toContain("1 mensaje(s) de números desconocidos descartado(s) sin leer");
+    expect(text).not.toMatch(/gerente|Ignora/);
+    expect(text).toContain(`${q.id} · Clínica Dental Retiro Demo`);
+    expect(text).toContain("necesita responsable");
+    expect(text).toContain(`Aprobados sin enviar a firma (1)\n  - ${a.id}`);
+    b.requestSignature(a.id, "Ana");
+    expect(b.dailyBriefing()).toContain(`Esperando la firma del cliente (1)\n  - ${a.id}`);
+    expect(text).not.toMatch(/[{}[\]]/); // no JSON
+  });
+
+  it("stores webhook messages once", () => {
+    const b = backoffice();
+    const m = { id: "wamid.X", from: "+34600000004", receivedAt: "2026-10-26T09:00:00Z", text: "hola" };
+    expect(b.receiveWhatsapp(m)).toBe(true);
+    expect(b.receiveWhatsapp(m)).toBe(false);
+    expect(b.whatsappInbox().messages.filter((x) => x.id === "wamid.X")).toHaveLength(1);
+  });
+});
+
 describe("MCP server", () => {
-  async function connect(role: "staff" | "manager" = "staff", opts: { audit?: AuditLog; outDir?: string } = {}) {
+  async function connect(role: "staff" | "manager" = "staff", opts: { audit?: AuditLog; outDir?: string; scheduler?: Scheduler } = {}) {
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     await createServer(backoffice(), role, opts).connect(serverSide);
     const client = new Client({ name: "test", version: "0.0.0" });
@@ -142,8 +173,9 @@ describe("MCP server", () => {
   it("exposes the tools with safety annotations", async () => {
     const { tools } = await (await connect()).listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
-      "approve_quote", "create_quote_draft", "draft_payment_reminder", "draft_whatsapp_reply", "get_audit_log", "get_catalogue",
-      "get_signature_status", "list_overdue_invoices", "list_whatsapp_inbox", "render_quote_pdf", "request_signature", "search_clients",
+      "approve_quote", "create_quote_draft", "daily_briefing", "draft_payment_reminder", "draft_visit_appointment", "draft_whatsapp_reply",
+      "find_free_slots", "get_audit_log", "get_catalogue", "get_signature_status", "list_overdue_invoices", "list_whatsapp_inbox",
+      "render_quote_pdf", "request_signature", "search_clients",
     ]);
     for (const name of ["approve_quote", "request_signature"]) expect(tools.find((t) => t.name === name)!.annotations?.destructiveHint).toBe(true);
     expect(tools.find((t) => t.name === "search_clients")!.annotations?.readOnlyHint).toBe(true);
@@ -171,6 +203,19 @@ describe("MCP server", () => {
     const entries = JSON.parse((log.content as { text: string }[])[0]!.text);
     expect(entries[0]).toMatchObject({ tool: "request_signature", role: "staff", outcome: "rejected" });
     expect(audit.entries).toHaveLength(2); // reading the log is not itself logged
+  });
+
+  it("serves calendar and briefing tools, with calendar errors as recoverable tool errors", async () => {
+    const client = await connect("staff", { scheduler: fixtureScheduler(today) });
+    const slots = await client.callTool({ name: "find_free_slots", arguments: { from: "2026-10-27" } });
+    expect(JSON.parse((slots.content as { text: string }[])[0]!.text).slots[0].start).toBe("2026-10-27T09:00:00+01:00");
+    const bad = await client.callTool({ name: "draft_visit_appointment", arguments: { clientId: "C001", start: "2026-10-25T10:00" } });
+    expect(bad.isError).toBe(true);
+    expect((bad.content as { text: string }[])[0]!.text).toMatch(/past|working hours/);
+    const unknown = await client.callTool({ name: "draft_visit_appointment", arguments: { clientId: "C999", start: "2026-10-27T09:00" } });
+    expect((unknown.content as { text: string }[])[0]!.text).toMatch(/search_clients/);
+    const briefing = await client.callTool({ name: "daily_briefing", arguments: {} });
+    expect((briefing.content as { text: string }[])[0]!.text).toMatch(/^Resumen del día/);
   });
 
   it("writes the quote PDF to the configured folder", async () => {

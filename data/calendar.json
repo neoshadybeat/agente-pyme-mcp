@@ -1,0 +1,11 @@
+{
+  "_comment": "Fictional Outlook calendar in Microsoft Graph's shape. Times use different zones on purpose, as Graph returns them. The clocks go back on Sunday 25 October 2026.",
+  "events": [
+    {"id": "EV-01", "subject": "Revisión anual (ficticia)", "start": {"dateTime": "2026-10-23T08:00:00.0000000", "timeZone": "UTC"}, "end": {"dateTime": "2026-10-23T09:00:00.0000000", "timeZone": "UTC"}, "showAs": "busy"},
+    {"id": "EV-02", "subject": "Instalación en obra (ficticia)", "start": {"dateTime": "2026-10-26T08:00:00.0000000", "timeZone": "UTC"}, "end": {"dateTime": "2026-10-26T10:00:00.0000000", "timeZone": "UTC"}, "showAs": "busy"},
+    {"id": "EV-03", "subject": "Reunión con proveedor (ficticia)", "start": {"dateTime": "2026-10-26T16:00:00.0000000", "timeZone": "Romance Standard Time"}, "end": {"dateTime": "2026-10-26T17:00:00.0000000", "timeZone": "Romance Standard Time"}, "showAs": "busy"},
+    {"id": "EV-04", "subject": "Visita anulada (ficticia)", "start": {"dateTime": "2026-10-27T09:00:00", "timeZone": "Europe/Madrid"}, "end": {"dateTime": "2026-10-27T10:00:00", "timeZone": "Europe/Madrid"}, "showAs": "busy", "isCancelled": true},
+    {"id": "EV-05", "subject": "Mantenimiento preventivo (ficticio)", "start": {"dateTime": "2026-10-27T11:00:00.0000000", "timeZone": "UTC"}, "end": {"dateTime": "2026-10-27T13:00:00.0000000", "timeZone": "UTC"}, "showAs": "busy"},
+    {"id": "EV-06", "subject": "Bloqueo libre (ficticio)", "start": {"dateTime": "2026-10-27T16:00:00", "timeZone": "Europe/Madrid"}, "end": {"dateTime": "2026-10-27T19:00:00", "timeZone": "Europe/Madrid"}, "showAs": "free"}
+  ]
+}

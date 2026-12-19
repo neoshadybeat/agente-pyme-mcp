@@ -2,36 +2,48 @@
 // ChatGPT connectors, or the agent in agent.ts). Run: node src/server.ts
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { AuditLog } from "./audit.ts";
 import { Backoffice, BackofficeError } from "./backoffice.ts";
+import { CalendarError, FixtureCalendar, Scheduler, type GraphEvent } from "./calendar.ts";
+import { captureError, initMonitoring } from "./monitoring.ts";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
-type Options = { audit?: AuditLog; outDir?: string };
+type Options = { audit?: AuditLog; outDir?: string; scheduler?: Scheduler };
+
+const CALENDAR_FIXTURE = fileURLToPath(new URL("../data/calendar.json", import.meta.url));
+export function fixtureScheduler(now?: () => Date, file = CALENDAR_FIXTURE) {
+  const { events } = JSON.parse(readFileSync(file, "utf8")) as { events: GraphEvent[] };
+  return new Scheduler(new FixtureCalendar(events), { now });
+}
 
 // The approver's role comes from the server's configuration, never from the model.
 export function createServer(backoffice: Backoffice, approverRole: "staff" | "manager" = "staff", opts: Options = {}) {
-  const server = new McpServer({ name: "agente-pyme", version: "0.2.0" });
+  const server = new McpServer({ name: "agente-pyme", version: "0.3.0" });
   const audit = opts.audit ?? new AuditLog();
   const outDir = opts.outDir ?? fileURLToPath(new URL("../out/", import.meta.url));
+  const scheduler = opts.scheduler ?? fixtureScheduler();
 
   // Every tool goes through here: one audit entry per call, and business-rule
   // violations go back to the model as tool errors it can recover from.
-  function result(tool: string, input: unknown, fn: () => unknown): ToolResult {
+  async function result(tool: string, input: unknown, fn: () => unknown, format: "json" | "text" = "json"): Promise<ToolResult> {
     try {
-      const text = JSON.stringify(fn(), null, 2);
+      const value = await fn();
+      const text = format === "text" ? String(value) : JSON.stringify(value, null, 2);
       if (tool !== "get_audit_log") audit.record({ tool, role: approverRole, input, outcome: "ok" });
       return { content: [{ type: "text", text }] };
     } catch (err) {
-      if (err instanceof BackofficeError) {
+      if (err instanceof BackofficeError || err instanceof CalendarError) {
         audit.record({ tool, role: approverRole, input, outcome: "rejected", detail: err.message });
         return { content: [{ type: "text", text: err.message }], isError: true };
       }
-      // Unexpected failures: logged, but the model only gets a generic message (no stack traces or paths).
+      // Unexpected failures: logged (and sent to Sentry if configured, without the input),
+      // but the model only gets a generic message (no stack traces or paths).
+      captureError(err, tool);
       audit.record({ tool, role: approverRole, input, outcome: "error", detail: err instanceof Error ? err.message : String(err) });
       return { content: [{ type: "text", text: "Internal error. The action was not completed." }], isError: true };
     }
@@ -178,6 +190,55 @@ export function createServer(backoffice: Backoffice, approverRole: "staff" | "ma
   );
 
   server.registerTool(
+    "find_free_slots",
+    {
+      title: "Find free slots",
+      description:
+        "Free slots in the company's Outlook calendar for an on-site visit, within working hours (Mon-Fri 09:00-14:00 and 16:00-19:00, Europe/Madrid). " +
+        "Times are returned with their UTC offset; quote them as given.",
+      inputSchema: {
+        from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe("First day to search, YYYY-MM-DD (Madrid date)"),
+        days: z.number().int().min(1).max(14).optional().describe("How many days to search, default 1"),
+        durationMinutes: z.number().int().min(30).max(480).optional().describe("Visit length, default 60"),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    (input) => result("find_free_slots", input, () => scheduler.freeSlots(input)),
+  );
+
+  server.registerTool(
+    "draft_visit_appointment",
+    {
+      title: "Draft visit appointment",
+      description:
+        "Draft a calendar appointment for a technical visit to a client, inviting the client's email on file. " +
+        "Pick a time from find_free_slots. Returns a draft only; nothing is created or sent.",
+      inputSchema: {
+        clientId: z.string(),
+        start: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/).describe("Madrid wall-clock time, YYYY-MM-DDTHH:mm"),
+        durationMinutes: z.number().int().min(30).max(480).optional(),
+        notes: z.string().max(1000).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    ({ clientId, ...visit }) =>
+      result("draft_visit_appointment", { clientId, ...visit }, () => scheduler.draftVisit(backoffice.getClient(clientId), visit)),
+  );
+
+  server.registerTool(
+    "daily_briefing",
+    {
+      title: "Daily briefing",
+      description:
+        "Plain-text summary of what needs attention today: overdue invoices, WhatsApp messages without a drafted reply, " +
+        "quotes waiting for approval, approved quotes not sent for signature, and signatures pending. Figures are computed by the system.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    () => result("daily_briefing", {}, () => backoffice.dailyBriefing(), "text"),
+  );
+
+  server.registerTool(
     "get_audit_log",
     {
       title: "Get audit log",
@@ -195,6 +256,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const dataFile = process.env.BACKOFFICE_DATA ?? fileURLToPath(new URL("../data/seed.json", import.meta.url));
   const role = process.env.APPROVER_ROLE === "manager" ? "manager" : "staff";
   const audit = new AuditLog({ file: process.env.AUDIT_LOG });
+  await initMonitoring();
   const server = createServer(Backoffice.fromFile(dataFile), role, { audit, outDir: process.env.QUOTES_DIR });
   await server.connect(new StdioServerTransport());
 }

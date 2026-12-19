@@ -53,6 +53,8 @@ const normalize = (s: string) => s.normalize("NFD").replace(/\p{Diacritic}/gu, "
 export class Backoffice {
   private data: Data;
   private now: () => Date;
+  // WhatsApp messages that already have a drafted reply (for the daily briefing).
+  private replied = new Set<string>();
 
   constructor(data: Data, now: () => Date = () => new Date()) {
     this.data = structuredClone(data);
@@ -75,6 +77,12 @@ export class Backoffice {
     return this.data.clients.filter((c) =>
       [c.id, c.name, c.taxId, c.email, c.city].some((field) => normalize(field).includes(q)),
     );
+  }
+
+  getClient(id: string): Client {
+    const client = this.data.clients.find((c) => c.id === id);
+    if (!client) throw new BackofficeError(`Unknown client ${id}. Use search_clients first.`);
+    return client;
   }
 
   catalogue(category?: string): Product[] {
@@ -203,12 +211,23 @@ export class Backoffice {
     };
   }
 
+  // Entry point for the WhatsApp Cloud API webhook (src/webhook.ts). Every
+  // message is stored, but the same sender filter applies when the inbox is
+  // read. Returns false for a message id already seen (Meta retries deliveries).
+  receiveWhatsapp(message: InboundMessage): boolean {
+    const inbox = this.data.whatsapp!.inbox;
+    if (inbox.some((m) => m.id === message.id)) return false;
+    inbox.push(message);
+    return true;
+  }
+
   draftWhatsappReply(messageId: string, text: string) {
     const message = this.data.whatsapp!.inbox.find((m) => m.id === messageId);
     if (!message || !this.allowedSender(message.from)) throw new BackofficeError(`Unknown message ${messageId}. Use list_whatsapp_inbox.`);
     const body = text.trim();
     if (!body) throw new BackofficeError("The reply is empty.");
     if (body.length > MAX_REPLY_CHARS) throw new BackofficeError(`The reply is longer than ${MAX_REPLY_CHARS} characters.`);
+    this.replied.add(message.id);
     return { to: message.from, inReplyTo: message.id, body, status: "draft — not sent" };
   }
 
@@ -265,6 +284,44 @@ export class Backoffice {
     const request = this.data.signatures!.find((s) => s.id === id || s.quoteId === id);
     if (!request) throw new BackofficeError(`No signature request for ${id}.`);
     return request;
+  }
+
+  // --- Daily briefing ---------------------------------------------------------
+  // Plain text on purpose: it reads the same in a terminal, an email or a chat,
+  // and the numbers come from code, not from the model summarising JSON.
+  dailyBriefing(): string {
+    const today = this.now().toISOString().slice(0, 10);
+    const overdue = this.overdueInvoices(1);
+    const inbox = this.whatsappInbox();
+    const toReply = inbox.messages.filter((m) => !this.replied.has(m.id));
+    const drafts = this.data.quotes.filter((q) => q.status === "draft");
+    const signed = new Set(this.data.signatures!.map((s) => s.quoteId));
+    const toSend = this.data.quotes.filter((q) => q.status === "approved" && !signed.has(q.id));
+    const awaitingSignature = this.data.signatures!.filter((s) => s.status === "pending");
+    const clientName = (id: string) => this.data.clients.find((c) => c.id === id)?.name ?? id;
+    const section = (title: string, items: string[]) => [`${title} (${items.length})`, ...(items.length ? items.map((i) => `  - ${i}`) : ["  - Nada pendiente."]), ""];
+
+    return [
+      `Resumen del día ${today} - ${this.data.company.name}`,
+      "",
+      ...section(
+        `Facturas vencidas, ${eur(round2(overdue.reduce((sum, i) => sum + i.total, 0)))} en total`,
+        overdue.map((i) => `${i.id} · ${i.clientName} · ${eur(i.total)} · ${i.daysOverdue} días`),
+      ),
+      ...section(
+        "WhatsApp por contestar",
+        toReply.map((m) => `${m.id} · ${m.clientName ?? m.from} · ${m.text.length > 70 ? `${m.text.slice(0, 70)}...` : m.text}`),
+      ),
+      ...(inbox.filteredFromUnknownSenders ? [`  (${inbox.filteredFromUnknownSenders} mensaje(s) de números desconocidos descartado(s) sin leer)`, ""] : []),
+      ...section(
+        "Presupuestos pendientes de aprobar",
+        drafts.map((q) => `${q.id} · ${clientName(q.clientId)} · ${eur(q.total)}${q.needsManagerApproval ? " · necesita responsable" : ""}`),
+      ),
+      ...section("Aprobados sin enviar a firma", toSend.map((q) => `${q.id} · ${clientName(q.clientId)} · ${eur(q.total)}`)),
+      ...section("Esperando la firma del cliente", awaitingSignature.map((s) => `${s.quoteId} · ${s.signer.name} · enviado ${s.createdAt.slice(0, 10)}`)),
+    ]
+      .join("\n")
+      .trimEnd();
   }
 
   // What the provider's webhook would do in production.
