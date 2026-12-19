@@ -1,0 +1,9 @@
+node_modules
+out
+.git
+.github
+.env
+.env.*
+*.log
+test
+evals
